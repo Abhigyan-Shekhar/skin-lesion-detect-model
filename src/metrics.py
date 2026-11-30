@@ -91,8 +91,9 @@ def compute_epoch_metrics(
     if probs is not None:
         targets = torch.tensor(y_true)
         logits = torch.tensor(probs)
-        metrics["top3_accuracy"] = topk_accuracy(logits, targets, 3)
-        metrics["top5_accuracy"] = topk_accuracy(logits, targets, 5)
+        for k in (3, 5):
+            if k < n_classes:
+                metrics[f"top{k}_accuracy"] = topk_accuracy(logits, targets, k)
         try:
             labels = list(range(n_classes))
             if n_classes == 2:
@@ -132,4 +133,6 @@ def build_classification_report(
     y_pred: Sequence[int],
     class_names: list[str],
 ) -> str:
-    return classification_report(y_true, y_pred, target_names=class_names, zero_division=0)
+    return classification_report(
+        y_true, y_pred, labels=list(range(len(class_names))), target_names=class_names, zero_division=0
+    )

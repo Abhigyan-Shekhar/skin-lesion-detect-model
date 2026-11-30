@@ -5,8 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from recall_training import evaluate_full_v3, train_v3
-from utils import read_yaml, write_json
+from utils import write_json
 
 
 def parse_args() -> argparse.Namespace:
@@ -15,55 +14,67 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def evaluate_split(bundle, split, out_dir):
+    from dataset import DermatologyDataset, build_transforms
+    from recall_training import evaluate_full_v3
+    from torch.utils.data import DataLoader
+
+    config = bundle["config"]
+    dataset = DermatologyDataset(
+        csv_path=config[f"{split}_csv"], image_dir=config["image_dir"],
+        image_column=bundle["image_column"], label_column=bundle["label_column"],
+        class_to_idx=bundle["class_to_idx"],
+        transform=build_transforms(int(config["image_size"]), train=False),
+    )
+    loader = DataLoader(dataset, batch_size=int(config["batch_size"]), shuffle=False,
+                        num_workers=int(config.get("num_workers", 2)))
+    return evaluate_full_v3(
+        bundle["model"], loader, bundle["class_names"], bundle["image_column"],
+        bundle["temperature"], bundle["device"], out_dir, tag=split, thresholds=bundle["thresholds"],
+    )
+
+
+def run_benchmark(base_config, models, output_root):
+    from recall_training import train_v3
+
+    output_root = Path(output_root)
+    rows = []
+    best_bundle = None
+    best_score = float("-inf")
+    for name in models:
+        config = dict(base_config, model_name=name)
+        out_dir = output_root / f"model_{name}"
+        bundle = train_v3(config, out_dir, config["train_csv"], config["val_csv"], config.get("label_column"))
+        metrics = evaluate_split(bundle, "val", out_dir)
+        rows.append({"model_name": name, "split": "val",
+                     **{key: value for key, value in metrics.items() if isinstance(value, float)}})
+        if metrics["recall_first_score"] > best_score:
+            best_score = metrics["recall_first_score"]
+            best_bundle = bundle
+            best_bundle["model"].cpu()
+        del bundle
+
+    if best_bundle is None:
+        raise ValueError("No backbone produced a validation score.")
+    comparison = pd.DataFrame(rows).sort_values("recall_first_score", ascending=False, kind="stable")
+    comparison.to_csv(output_root / "benchmark_comparison.csv", index=False)
+    name = best_bundle["config"]["model_name"]
+    best_dir = output_root / f"model_{name}"
+    best_bundle["model"].to(best_bundle["device"])
+    test_metrics = evaluate_split(best_bundle, "test", best_dir)
+    write_json(output_root / "benchmark_summary.json", {
+        "best_model": name, "selection_split": "val", "test_metrics": test_metrics,
+    })
+    write_json(output_root / "best_model.json", {"model_name": name, "output_dir": str(best_dir)})
+    return comparison, best_bundle
+
+
 def main() -> None:
-    args = parse_args()
-    base_config = read_yaml(args.config)
-    models = base_config.get("models", ["convnext_tiny"])
-    output_root = Path(base_config.get("output_dir", "outputs_v3"))
-    rows: list[dict] = []
+    from utils import read_yaml
 
-    for model_name in models:
-        config = dict(base_config)
-        config["model_name"] = model_name
-        out_dir = output_root / f"model_{model_name}"
-        print(f"\n===== Training {model_name} =====")
-        bundle = train_v3(
-            config=config,
-            output_dir=out_dir,
-            train_csv=config["train_csv"],
-            val_csv=config["val_csv"],
-            label_column_override=config.get("label_column"),
-        )
-        from dataset import DermatologyDataset, build_transforms
-        from torch.utils.data import DataLoader
-
-        test_dataset = DermatologyDataset(
-            csv_path=config["test_csv"],
-            image_dir=config["image_dir"],
-            image_column=bundle["image_column"],
-            label_column=bundle["label_column"],
-            class_to_idx=bundle["class_to_idx"],
-            transform=build_transforms(int(config["image_size"]), train=False),
-        )
-        test_loader = DataLoader(test_dataset, batch_size=int(config["batch_size"]), shuffle=False)
-        metrics = evaluate_full_v3(
-            bundle["model"],
-            test_loader,
-            bundle["class_names"],
-            bundle["image_column"],
-            bundle["temperature"],
-            bundle["device"],
-            out_dir,
-            tag="test",
-            thresholds=bundle["thresholds"],
-        )
-        rows.append({"model_name": model_name, **{k: v for k, v in metrics.items() if isinstance(v, float)}})
-
-    comparison = pd.DataFrame(rows).sort_values("recall_first_score", ascending=False)
-    comparison_path = output_root / "benchmark_comparison.csv"
-    comparison.to_csv(comparison_path, index=False)
-    write_json(output_root / "benchmark_summary.json", {"best_model": comparison.iloc[0]["model_name"]})
-    print(f"\nSaved benchmark to {comparison_path}")
+    config = read_yaml(parse_args().config)
+    comparison, _ = run_benchmark(config, config.get("models", ["convnext_tiny"]),
+                                  config.get("output_dir", "outputs_v3"))
     print(comparison)
 
 

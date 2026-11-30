@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from coarse_fusion import predict_coarse_label, tune_alpha
+from coarse_fusion import predict_coarse_label
 from history_simulator import simulate_answers_batch, simulation_coverage
 from metrics import compute_epoch_metrics, macro_recall, recall_first_selection_score
 from utils import write_json
@@ -27,7 +27,7 @@ def run_fusion_experiments(
     device: torch.device,
     temperature: float,
     output_dir: str | Path,
-    alpha: float | None = None,
+    alpha: float = 0.6,
 ) -> dict[str, Any]:
     output_dir = Path(output_dir)
     model.eval()
@@ -57,8 +57,8 @@ def run_fusion_experiments(
     simulated_answers = simulate_answers_batch(test_df.iloc[: len(y_true)])
     coverage = simulation_coverage(test_df.iloc[: len(y_true)])
 
-    if alpha is None:
-        alpha, _ = tune_alpha(image_prob_rows, simulated_answers, y_true, class_names)
+    if alpha is None or not 0 <= alpha <= 1:
+        raise ValueError("Set alpha in advance or tune it on validation data, not the test set.")
 
     fused_preds_b: list[int] = []
     for probs, answers in zip(image_prob_rows, simulated_answers):

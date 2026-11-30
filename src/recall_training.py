@@ -81,7 +81,10 @@ def make_loss_v3(
 ) -> nn.Module:
     labels = train_dataset.df[train_dataset.label_column].astype(str).tolist()
     classes = np.array(sorted(train_dataset.class_to_idx.keys()))
-    balanced = compute_class_weight(class_weight="balanced", classes=classes, y=labels)
+    balanced = (
+        compute_class_weight(class_weight="balanced", classes=classes, y=labels)
+        if config.get("use_class_weights", True) else np.ones(len(classes))
+    )
     multipliers = load_class_loss_multipliers(config.get("class_map_path"))
     weights = []
     for cls_name, balanced_w in zip(classes, balanced):
@@ -123,7 +126,7 @@ def calibrate_temperature(
 
     optimizer = LBFGS(scaler.parameters(), lr=0.01, max_iter=max_iter)
     optimizer.step(closure)
-    return float(scaler.temperature.item())
+    return float(scaler.temperature.detach().clamp(min=0.05).item())
 
 
 def collect_logits(
@@ -192,6 +195,15 @@ def evaluate_full_v3(
         class_names=class_names,
     )
     metrics["tag"] = tag or "default"
+    if "referral_urgent" in class_names:
+        urgent = class_names.index("referral_urgent")
+        calls = cal_preds == urgent
+        metrics["referral_urgent_rate"] = float(calls.mean())
+        metrics["referral_urgent_precision"] = float(
+            np.sum(calls & (targets_np == urgent)) / max(int(calls.sum()), 1)
+        )
+    metrics["argmax_accuracy"] = float(np.mean(cal_probs.argmax(axis=1) == targets_np))
+    metrics["majority_baseline_accuracy"] = float(np.bincount(targets_np).max() / len(targets_np))
     metrics["temperature"] = T
     metrics["calibrated_nll"] = float(F.cross_entropy(logits_t / T, targets_t).item())
     metrics["disclaimer"] = DISCLAIMER_TEXT
@@ -242,13 +254,15 @@ def evaluate_full_v3(
 
     rows = []
     for i in range(len(targets_np)):
-        top3_idx = np.argsort(cal_probs[i])[::-1][: min(3, n_classes)]
+        top_idx = int(cal_probs[i].argmax())
         rows.append(
             {
                 "image_id": all_image_ids[i],
                 "true_label": class_names[targets_np[i]],
                 "predicted_label": class_names[cal_preds[i]],
-                "top1_prob": round(float(cal_probs[i][top3_idx[0]]), 6),
+                "predicted_label_prob": round(float(cal_probs[i][cal_preds[i]]), 6),
+                "argmax_label": class_names[top_idx],
+                "top1_prob": round(float(cal_probs[i][top_idx]), 6),
             }
         )
     pd.DataFrame(rows).to_csv(predictions_dir / f"predictions_top3{suffix}.csv", index=False)
@@ -337,7 +351,6 @@ def train_v3(
     history: list[dict] = []
     best_score = -1.0
     patience = int(config.get("early_stopping_patience", 7))
-    patience_counter = 0
     global_epoch = 0
 
     phases = [
@@ -351,10 +364,10 @@ def train_v3(
     ]
 
     for phase in phases:
+        patience_counter = 0
+        phase_best = float("-inf")
         if phase["unfreeze"]:
             unfreeze_last_blocks(config["model_name"], model)
-            patience_counter = 0
-            print(f"Reset early-stopping patience for phase: {phase['name']}")
         optimizer = AdamW(
             filter(lambda p: p.requires_grad, model.parameters()),
             lr=phase["lr"],
@@ -404,7 +417,6 @@ def train_v3(
 
             if current_score > best_score:
                 best_score = current_score
-                patience_counter = 0
                 save_checkpoint(
                     checkpoints_dir / "best.pt",
                     model,
@@ -416,18 +428,21 @@ def train_v3(
                     label_column,
                     best_score,
                 )
+            if current_score > phase_best:
+                phase_best = current_score
+                patience_counter = 0
             else:
                 patience_counter += 1
             if patience_counter >= patience:
                 print("Early stopping.")
                 break
-        if patience_counter >= patience:
-            break
 
     ckpt_path = checkpoints_dir / "best.pt"
-    if ckpt_path.exists():
-        ckpt = torch.load(ckpt_path, map_location=device)
-        model.load_state_dict(ckpt["model_state_dict"])
+    if best_score < 0:
+        raise RuntimeError("No valid checkpoint was selected during this run.")
+    ckpt = torch.load(ckpt_path, map_location=device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
 
     temperature = calibrate_temperature(model, val_loader, device)
     write_json(metrics_dir / "temperature.json", {"temperature": temperature})

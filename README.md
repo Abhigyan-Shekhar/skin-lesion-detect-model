@@ -18,6 +18,14 @@ This repository is not a clinical product. It must not be used for autonomous di
 - Not for clinical deployment
 - Doctor review required
 
+## Three-Class Benchmark (v3)
+
+[Open the v3 training notebook in Colab](https://colab.research.google.com/github/Abhigyan-Shekhar/skin-lesion-detect-model/blob/v3/notebooks/train_main_class_v3_colab.ipynb). Use a fresh runtime. Set `RUN_FULL_BACKBONE_BENCHMARK = False` for a single EfficientNet-B0 run.
+
+The three outputs are infectious, non-urgent dermatologic, and urgent referral. The benchmark ranks backbones on validation data using the average of macro recall and urgent-referral recall. `outputs_v3/benchmark_comparison.csv` is a validation leaderboard, not a test result. Read the selected model's held-out results in `outputs_v3/benchmark_summary.json`.
+
+Compare thresholded accuracy with argmax accuracy and the majority-class baseline. Read urgent recall alongside urgent precision and the fraction of cases flagged: calling every case urgent gets perfect urgent recall. Top-3 and top-5 cannot distinguish models in a three-class task.
+
 ## Demo Screenshots
 
 Research demo flow with bundled model selection, image upload, predictions, adaptive questions, and algorithm output.

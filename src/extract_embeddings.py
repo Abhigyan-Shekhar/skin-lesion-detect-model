@@ -36,6 +36,8 @@ def build_embedding_model(model_name: str, checkpoint_path: str | Path, device: 
 
     name = model_name.lower()
 
+    swin_features = model.forward_features if name == "swin_tiny" else None
+
     def forward_features(x: torch.Tensor) -> torch.Tensor:
         if name == "efficientnet_b0":
             x = model.features(x)
@@ -56,7 +58,9 @@ def build_embedding_model(model_name: str, checkpoint_path: str | Path, device: 
             x = model.features(x)
             x = model.avgpool(x)
             return torch.flatten(x, 1)
-        return model(x)
+        if swin_features is not None:
+            return model.forward_head(swin_features(x), pre_logits=True)
+        raise ValueError(f"Unsupported embedding backbone: {name}")
 
     model.forward_features = forward_features  # type: ignore[attr-defined]
     return model
@@ -102,7 +106,7 @@ def extract_embeddings(
             image_ids.extend(str(ids[i]) for i in range(len(batch_labels)))
 
     dim = _embedding_dim(model_name)
-    columns = [f"emb_{i}" for i in range(rows[0] if rows else range(dim))]
+    columns = [f"emb_{i}" for i in range(len(rows[0]) if rows else dim)]
     df = pd.DataFrame(rows, columns=columns)
     df["image_id"] = image_ids
     df["label_idx"] = labels
