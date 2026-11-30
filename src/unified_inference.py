@@ -62,7 +62,9 @@ def main() -> None:
     if args.coarse_fusion:
         opd_branch = dual_model_result.get("branches", {}).get("opd", {})
         top_preds = opd_branch.get("top_predictions", [])
-        image_probs = {row["label"]: float(row["probability"]) for row in top_preds}
+        image_probs = opd_branch.get("coarse_probabilities") or {
+            row["label"]: float(row["probability"]) for row in top_preds
+        }
         fused_label, fused_probs = predict_coarse_label(image_probs, answers, alpha=args.fusion_alpha)
         result["coarse_fusion"] = {
             "image_only_probs": image_probs,

@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from coarse_fusion import COARSE_QUESTION_BANKS, answer_is_positive, predict_coarse_label
+from label_groups import COARSE_CLASS_NAMES
 from utils import DISCLAIMER_TEXT, write_json
 
 
@@ -227,6 +229,17 @@ HAM10000_GLOBAL_RED_FLAGS: dict[str, dict[str, Any]] = {
 }
 
 QUESTION_PROFILES: dict[str, dict[str, Any]] = {
+    "coarse_3way": {
+        "display_name": "Three-category research triage",
+        "question_banks": {
+            label: {"display_name": label.replace("_", " ").capitalize(),
+                    "possible_labels": [label], "questions": questions}
+            for label, questions in COARSE_QUESTION_BANKS.items()
+        },
+        "general_questions": OPD_GENERAL_QUESTIONS,
+        "global_red_flags": OPD_GLOBAL_RED_FLAGS,
+        "candidate_label": "category",
+    },
     "opd": {
         "display_name": "Broad OPD dermatology triage",
         "question_banks": OPD_QUESTION_BANKS,
@@ -415,19 +428,6 @@ def diagnosis_guided_supported(predictions_payload: dict[str, Any] | list[dict[s
     return any(diagnosis_group_for_label(prediction.label) != "general" for prediction in predictions)
 
 
-def answer_is_positive(value: Any) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return None
-    text = str(value).strip().lower()
-    if text in {"yes", "y", "true", "1", "present", "positive"}:
-        return True
-    if text in {"no", "n", "false", "0", "absent", "negative"}:
-        return False
-    return None
-
-
 def profile_alias_map(profile_name: str) -> dict[str, str]:
     banks = QUESTION_PROFILES[profile_name]["question_banks"]
     alias_map: dict[str, str] = {}
@@ -438,11 +438,8 @@ def profile_alias_map(profile_name: str) -> dict[str, str]:
     return alias_map
 
 
-# Map 3-way coarse / 8-way main-class model outputs to OPD question-bank candidates.
+# Legacy 8-way main-class model outputs used by the OPD question bank.
 COARSE_LABEL_TO_OPD_CANDIDATE: dict[str, str] = {
-    "infectious": "fungal_infection",
-    "non_urgent_dermatologic": "inflammatory_mimics",
-    "referral_urgent": "deep_bacterial_infection_urgent",
     "infectious disorders": "fungal_infection",
     "inflammatory disorders": "inflammatory_mimics",
     "pigmentary disorders": "inflammatory_mimics",
@@ -461,6 +458,8 @@ def candidate_for_label(label: str, profile_name: str) -> str | None:
 
 
 def parse_predictions(payload: dict[str, Any] | list[dict[str, Any]]) -> list[Prediction]:
+    if isinstance(payload, dict) and "coarse_probabilities" in payload:
+        return [Prediction(label, float(p)) for label, p in payload["coarse_probabilities"].items()]
     rows = payload.get("top_predictions", payload) if isinstance(payload, dict) else payload
     return [
         Prediction(label=str(row["label"]), probability=float(row.get("probability", row.get("prob", 0.0))))
@@ -798,9 +797,14 @@ def score_diagnosis_guided_answers(
 
 
 def detect_profile(predictions: list[Prediction]) -> str:
-    profile_hits = {name: 0 for name in QUESTION_PROFILES}
+    labels = {p.label for p in predictions}
+    if labels.intersection(COARSE_CLASS_NAMES):
+        if labels != set(COARSE_CLASS_NAMES) or len(predictions) != len(COARSE_CLASS_NAMES):
+            raise ValueError("Provide exactly the three v3 categories; use top_k >= 3.")
+        return "coarse_3way"
+    profile_hits = {"opd": 0, "ham10000": 0}
     for prediction in predictions:
-        for profile_name in QUESTION_PROFILES:
+        for profile_name in profile_hits:
             if candidate_for_label(prediction.label, profile_name):
                 profile_hits[profile_name] += 1
     if profile_hits["ham10000"] > profile_hits["opd"]:
@@ -872,6 +876,9 @@ def get_adaptive_questions(
         copied["type"] = "adaptive"
         copied["profile"] = resolved_profile
         copied["candidate"] = candidate_id
+        if resolved_profile == "coarse_3way":
+            copied["candidate_score"] = normalized[candidate_id]
+            copied["red_flag_weight"] = int(bool(question.get("red_flag")))
         copied["candidate_display_name"] = profile["question_banks"][candidate_id]["display_name"]
         questions.append(copied)
         seen_ids.add(copied["id"])
@@ -918,6 +925,10 @@ def determine_opd_urgency(
         return {"level": "emergency", "review_priority": "Immediate emergency evaluation by clinician."}
     if has_rapid_fever_diabetes or red_flag_score >= 3 or top_category == "deep_bacterial_infection_urgent":
         return {"level": "urgent dermatologist review", "review_priority": "Same-day or urgent clinician review recommended."}
+    if top_category == "referral_urgent":
+        return {"level": "urgent dermatologist review", "review_priority": (
+            "The research model selected the referral bucket. A clinician must determine actual urgency."
+        )}
     if red_flag_score > 0:
         return {"level": "routine dermatologist review", "review_priority": "Clinician review required; prioritize if symptoms progress."}
     return {"level": "non-urgent / monitor with doctor advice", "review_priority": "Routine clinician review required for interpretation."}
@@ -1018,6 +1029,9 @@ def score_answers(
             if global_flag["text"] not in key_positive:
                 key_positive.append(global_flag["text"])
 
+    if resolved_profile == "coarse_3way":
+        image_probs = {p.label: p.probability for p in parsed}
+        _, scores = predict_coarse_label(image_probs, answers)
     differential = differential_rows(scores, resolved_profile)
     urgency = determine_urgency(resolved_profile, red_flags, answers, differential)
     return {
@@ -1037,20 +1051,18 @@ def score_answers(
 def score_combined_answers(
     combined_payload: dict[str, Any],
     answers: dict[str, Any],
+    max_category_questions: int = 12,
+    patient_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     branches = combined_payload.get("branches", {})
     branch_outputs: dict[str, dict[str, Any]] = {}
     branch_questions: dict[str, list[dict[str, Any]]] = {}
 
     for branch_name, payload in branches.items():
-        profile_name = "ham10000" if branch_name == "ham10000" else "opd"
-        branch_outputs[branch_name] = score_answers(payload, answers, profile_name=profile_name)
-        branch_questions[branch_name] = get_adaptive_questions(
-            parse_predictions(payload),
-            include_general=False,
-            max_category_questions=8,
-            profile_name=profile_name,
-        )
+        result = run_engine(payload, answers, max_category_questions=max_category_questions,
+                            patient_context=patient_context)
+        branch_outputs[branch_name] = result["scoring"]
+        branch_questions[branch_name] = result["questions"]
 
     combined_differential: list[dict[str, Any]] = []
     for branch_name, branch_output in branch_outputs.items():
@@ -1114,51 +1126,50 @@ def run_engine(
     max_category_questions: int = 12,
     patient_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if diagnosis_guided_supported(predictions_payload):
-        questions = diagnosis_guided_question_candidates(predictions_payload)[:max_category_questions]
-        scoring = score_diagnosis_guided_answers(
-            predictions_payload,
-            answers or {},
-            patient_context=patient_context,
-        )
-        return {
-            "profile": "diagnosis_guided",
-            "profile_display_name": "Abhigyan Algorithm",
-            "questions": questions,
-            "scoring": scoring,
-            "disclaimer": DISCLAIMER_TEXT,
-        }
-
     if is_combined_payload(predictions_payload):
         branches = predictions_payload["branches"]
-        branch_question_lists: list[list[dict[str, Any]]] = []
-        for branch_name, branch_payload in branches.items():
-            branch_profile = "ham10000" if branch_name == "ham10000" else "opd"
-            branch_question_lists.append(
-                get_adaptive_questions(
-                    parse_predictions(branch_payload),
-                    profile_name=branch_profile,
-                    max_category_questions=max(4, max_category_questions // max(len(branches), 1)),
-                )
-            )
-        scoring = score_combined_answers(predictions_payload, answers or {})
+        if len(branches) == 1:
+            return run_engine(next(iter(branches.values())), answers, max_category_questions, patient_context)
+        scoring = score_combined_answers(predictions_payload, answers or {},
+                                        max(4, max_category_questions // max(len(branches), 1)), patient_context)
         return {
             "profile": "combined",
             "profile_display_name": "Combined clinical + lesion reasoning",
-            "questions": merge_questions(*branch_question_lists),
-            "branch_questions": scoring.get("branch_questions", {}),
+            "questions": merge_questions(*scoring["branch_questions"].values()),
+            "branch_questions": scoring["branch_questions"],
             "scoring": scoring,
             "disclaimer": DISCLAIMER_TEXT,
         }
 
     predictions = parse_predictions(predictions_payload)
     profile_name = detect_profile(predictions)
+    if profile_name != "coarse_3way" and diagnosis_guided_supported(predictions_payload):
+        scoring = score_diagnosis_guided_answers(
+            predictions_payload,
+            answers or {},
+            patient_context=patient_context,
+        )
+        ranked = [{"label": row["diagnosis"], "probability": row["score"]}
+                  for row in scoring["updated_differential"] if row["score"] > 0]
+        answered = {key for key, value in (answers or {}).items() if value not in (None, "")}
+        questions = [q for q in diagnosis_guided_question_candidates(ranked) if q["id"] not in answered]
+        return {
+            "profile": "diagnosis_guided",
+            "profile_display_name": "Abhigyan Algorithm",
+            "questions": questions[:max_category_questions],
+            "scoring": scoring,
+            "disclaimer": DISCLAIMER_TEXT,
+        }
+
+    scoring = score_answers(predictions, answers or {}, profile_name=profile_name)
+    question_priors = predictions
+    if profile_name == "coarse_3way":
+        question_priors = [Prediction(row["category"], row["score"]) for row in scoring["updated_differential"]]
     questions = get_adaptive_questions(
-        predictions,
+        question_priors,
         max_category_questions=max_category_questions,
         profile_name=profile_name,
     )
-    scoring = score_answers(predictions, answers or {}, profile_name=profile_name)
     return {
         "profile": profile_name,
         "profile_display_name": QUESTION_PROFILES[profile_name]["display_name"],

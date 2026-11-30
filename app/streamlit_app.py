@@ -16,7 +16,6 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from fusion import build_combined_payload
-from coarse_fusion import predict_coarse_label
 from image_quality import assess_image_quality, image_quality_warning_text
 from router import run_modality_gated_inference
 from summary_generator import generate_summary, summary_to_text
@@ -381,13 +380,16 @@ def render_questions() -> None:
         st.info("Add model or manual predictions first.")
         return
 
-    belief_state = build_belief_state(
-        predictions_payload,
-        answers=st.session_state.answers,
-        patient_context=st.session_state.patient_intake,
-        image_quality=st.session_state.image_quality,
-        modality=st.session_state.modality,
-    )
+    try:
+        belief_state = build_belief_state(
+            predictions_payload, answers=st.session_state.answers,
+            patient_context=st.session_state.patient_intake,
+            image_quality=st.session_state.image_quality, modality=st.session_state.modality,
+        )
+    except ValueError as exc:
+        reset_reasoning_state()
+        st.warning(str(exc))
+        return
     st.session_state.belief_state = belief_state
     st.session_state.engine_output = belief_state["engine_output"]
 
@@ -416,10 +418,10 @@ def render_questions() -> None:
                     st.session_state.answers[next_question["id"]] = value.strip()
                     st.rerun()
             else:
-                selected = st.radio(next_question["text"], ["Yes", "No"], horizontal=True)
+                selected = st.radio(next_question["text"], ["Yes", "No", "Not sure"], index=None, horizontal=True)
                 submitted = st.form_submit_button("Save Answer")
-                if submitted:
-                    st.session_state.answers[next_question["id"]] = selected == "Yes"
+                if submitted and selected is not None:
+                    st.session_state.answers[next_question["id"]] = {"Yes": True, "No": False, "Not sure": "unknown"}[selected]
                     st.rerun()
     else:
         st.info(f"Questioning stopped: {', '.join(belief_state['stop_reasons']) or 'complete'}.")
@@ -444,25 +446,12 @@ def render_questions() -> None:
         with st.expander("Scoring payload", expanded=False):
             st.json(scoring)
 
-        payload = st.session_state.predictions_payload
-        top_preds = payload.get("top_predictions", payload) if isinstance(payload, dict) else payload
-        if isinstance(top_preds, list) and top_preds:
-            image_probs = {
-                str(row["label"]): float(row.get("probability", row.get("prob", 0.0)))
-                for row in top_preds
-            }
-            fused_label, fused_probs = predict_coarse_label(
-                image_probs, st.session_state.answers, alpha=0.6
-            )
-            st.subheader("3-class fusion (image + history)")
-            col_a, col_b = st.columns(2)
-            with col_a:
-                st.caption("Image-only top label")
-                st.write(max(image_probs, key=image_probs.get))
-            with col_b:
-                st.caption("Fused triage label")
-                st.write(fused_label)
-            st.json({"fused_probs": fused_probs})
+        branches = scoring.get("branch_outputs", {}).values() if scoring["profile"] == "combined" else [scoring]
+        for branch in branches:
+            if branch["profile"] == "coarse_3way":
+                st.subheader("Three-category triage scores")
+                st.caption("Image plus reported history. Research scores, not diagnostic probabilities.")
+                st.json({row["category"]: row["score"] for row in branch["updated_differential"]})
 
 
 def render_summary() -> None:

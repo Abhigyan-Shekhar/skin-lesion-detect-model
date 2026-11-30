@@ -371,7 +371,9 @@ python src/inference.py \
 
 ## Run adaptive question engine
 
-The primary adaptive workflow is now the `Abhigyan Algorithm`.
+The primary adaptive workflow is the `Abhigyan Algorithm`. On v3 it preserves the three model categories: an urgent-referral score is not a diagnosis of an infection or a tumor. The history rules update those scores only for explicit answers to recognized questions. Scores are research heuristics, not calibrated probabilities after history is added.
+
+Clinical and dermoscopic predictions are scored within their own label spaces. In the diagnosis-guided pathway, follow-up questions are ranked from the updated differential, not just the original image ranking. See the [fusion evaluation protocol](change_logs/v3-recall-3class.md#fusion-experiments-a--b--c) for the distinction between simulated and observed history.
 
 It uses:
 

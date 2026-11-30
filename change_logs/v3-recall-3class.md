@@ -228,9 +228,11 @@ Reported in `fusion_lift.json`:
 
 | Experiment | Description |
 |------------|-------------|
-| **A** | Image-only (calibrated softmax argmax or thresholds) |
+| **A** | Image-only calibrated softmax argmax (not the separate thresholded benchmark) |
 | **B** | Image + **oracle** history from metadata keyword rules (`history_simulator.py`) |
-| **C** | Image + **partial** history (same simulator; empty answers when no rules match) |
+| **C** | Image + independently recorded answers from optional `observed_<question_id>` columns, matched by image ID. Not measured when none are available. |
+
+B uses the reference diagnosis to generate answers and must not be interpreted as patient-history benefit. For C, only record answers obtained independently of the diagnosis and before the reference outcome was known (for example, `observed_fever` as yes/no). Unknown or absent answers leave the image scores unchanged. A and C use the same images, including image-only fallback where history is missing; report `rows_with_observed_history` alongside the difference.
 
 Key metrics:
 

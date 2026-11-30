@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import math
+from numbers import Real
 from typing import Any, Sequence
-
-import numpy as np
 
 from label_groups import COARSE_CLASS_NAMES
 
@@ -28,6 +28,17 @@ COARSE_QUESTION_BANKS: dict[str, list[dict[str, Any]]] = {
 }
 
 
+def answer_is_positive(value: Any) -> bool | None:
+    if isinstance(value, Real) and value in (0, 1):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"yes", "y", "true", "1", "present", "positive"}:
+        return True
+    if text in {"no", "n", "false", "0", "absent", "negative"}:
+        return False
+    return None
+
+
 def initial_coarse_scores(image_probs: dict[str, float]) -> dict[str, float]:
     return {name: float(image_probs.get(name, 0.0)) for name in COARSE_CLASS_NAMES}
 
@@ -40,10 +51,9 @@ def score_coarse_history(
     for coarse_name, questions in COARSE_QUESTION_BANKS.items():
         for question in questions:
             qid = question["id"]
-            raw = answers.get(qid)
-            if raw is None:
+            positive = answer_is_positive(answers.get(qid))
+            if positive is None:
                 continue
-            positive = str(raw).strip().lower() in {"yes", "y", "true", "1", "positive"}
             weight = float(question.get("positive_weight", 0.1))
             if positive:
                 scores[coarse_name] += weight
@@ -72,10 +82,19 @@ def predict_coarse_label(
     answers: dict[str, Any] | None = None,
     alpha: float = 0.6,
 ) -> tuple[str, dict[str, float]]:
-    if not answers:
-        best = max(image_probs, key=image_probs.get)
-        return best, image_probs
-    history = score_coarse_history(answers)
+    if set(image_probs) != set(COARSE_CLASS_NAMES):
+        raise ValueError("Coarse fusion requires all three v3 probabilities; use top_k >= 3.")
+    if not 0 <= alpha <= 1 or not all(math.isfinite(p) and 0 <= p <= 1 for p in image_probs.values()):
+        raise ValueError("Image probabilities and alpha must be finite values between 0 and 1.")
+    if not math.isclose(sum(image_probs.values()), 1.0, abs_tol=1e-5):
+        raise ValueError("The three image probabilities must sum to 1.")
+    answers = answers or {}
+    if not any(answer_is_positive(answers.get(q["id"])) is not None
+               for bank in COARSE_QUESTION_BANKS.values() for q in bank):
+        return max(image_probs, key=image_probs.get), dict(image_probs)
+    # Apply evidence to the image prior before blending. Starting from uniform
+    # can make a positive answer lower its own class score for a confident image.
+    history = score_coarse_history(answers, prior_scores=image_probs)
     fused = fuse_image_and_history(image_probs, history, alpha=alpha)
     best = max(fused, key=fused.get)
     return best, fused

@@ -9,6 +9,7 @@ import torch
 from PIL import Image
 
 from dataset import build_transforms
+from label_groups import COARSE_CLASS_NAMES
 from models import build_model
 from utils import DISCLAIMER_TEXT, resolve_device
 
@@ -80,7 +81,7 @@ def predict_with_bundle(
         for value, index in zip(values, indices)
     ]
     max_prob = float(values[0].item()) if len(values) else 0.0
-    return {
+    result = {
         "top_predictions": predictions,
         "confidence_level": confidence_level(max_prob),
         "max_probability": round(max_prob, 6),
@@ -89,6 +90,10 @@ def predict_with_bundle(
         "task_name": bundle["config"].get("task_name"),
         "disclaimer": DISCLAIMER_TEXT,
     }
+    if set(bundle["class_to_idx"]) == set(COARSE_CLASS_NAMES):
+        # Display top-k is optional; history fusion needs the whole label space.
+        result["coarse_probabilities"] = {bundle["idx_to_class"][i]: float(p) for i, p in enumerate(probs.tolist())}
+    return result
 
 
 def predict_single_checkpoint(

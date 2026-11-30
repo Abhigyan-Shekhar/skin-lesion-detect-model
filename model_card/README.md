@@ -27,7 +27,7 @@ This model is for non-commercial research use only. It is not a medical device. 
 
 ## V3 recall-first 3-class variant
 
-A separate training path (`notebooks/train_main_class_v3_colab.ipynb`) consolidates 8 main classes into 3 triage buckets and optimizes for **sensitivity**, especially `referral_urgent` (neoplasm / undiagnosed). Expect lower precision and macro F1 in exchange for fewer false negatives on urgent cases. Image predictions can be fused with adaptive history (`src/coarse_fusion.py`); see `fusion_lift.json` for measured lift vs image-only.
+A separate training path (`notebooks/train_main_class_v3_colab.ipynb`) consolidates 8 main classes into 3 research buckets and optimizes for sensitivity, especially `referral_urgent` (neoplasm / undiagnosed). This bucket is a dataset proxy, not clinician-adjudicated urgency. Read the held-out image metrics in `benchmark_summary.json`. In `fusion_lift.json`, experiment B uses reference diagnoses to simulate history; it does not measure the value of patient answers. Experiment C is unmeasured unless independently recorded answers are available.
 
 ## Intended Use
 
